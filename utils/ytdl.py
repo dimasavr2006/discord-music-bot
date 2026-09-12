@@ -1,144 +1,164 @@
-import yt_dlp
+import asyncio
+import json
+import logging
+import os
+import sys
+from dataclasses import dataclass
+from typing import Any
 
-YDL_OPTS = {
-    'format': 'bestaudio/best',
-    'quiet': True,
-    'no_warnings': True,
-    'default_search': 'ytsearch',
-    'nocheckcertificate': True,
-    'ignoreerrors': True,
-    'logtostderr': False,
-    'extractor_args': {
-        'youtube': {
-            'player_client': ['android', 'ios', 'mweb', 'web']
-        }
-    }
-}
+from config import (
+    EXTRACT_CONCURRENCY,
+    EXTRACT_WAITERS,
+    MAX_PLAYLIST_TRACKS,
+    PLAYLIST_EXTRACT_TIMEOUT,
+    TRACK_EXTRACT_TIMEOUT,
+)
 
+logger = logging.getLogger(__name__)
+
+
+class ExtractionError(RuntimeError):
+    pass
+
+
+class ExtractionBusyError(ExtractionError):
+    pass
+
+
+@dataclass
 class Track:
-    def __init__(self, title, url, duration, requester, thumbnail=None, audio_url=None, http_headers=None):
-        self.title = title
-        self.url = url
-        self.duration = duration
-        self.requester = requester
-        self.thumbnail = thumbnail
-        self.audio_url = audio_url
-        self.http_headers = http_headers or {}
+    title: str
+    url: str
+    duration: float
+    requester: Any
+    thumbnail: str | None = None
+    audio_url: str | None = None
+    http_headers: dict[str, str] | None = None
 
-def normalize_url(entry):
-    if not entry:
-        return None
-    url = entry.get('webpage_url') or entry.get('url')
-    entry_id = entry.get('id')
-
-    if url and (url.startswith('http://') or url.startswith('https://')):
-        return url
-    elif entry_id:
-        return f"https://www.youtube.com/watch?v={entry_id}"
-    elif url:
-        return f"https://www.youtube.com/watch?v={url}"
-    return None
-
-def extract_music(query: str, requester):
-    is_url = query.startswith('http://') or query.startswith('https://')
-
-    opts = {
-        **YDL_OPTS,
-        'extract_flat': True if (is_url and ('list=' in query or 'playlist' in query)) else False
-    }
-
-    search_target = query if is_url else f"ytsearch1:{query}"
-
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(search_target, download=False)
-        if not info:
-            return [], None
-
-        if 'entries' in info and not is_url:
-            entries = [e for e in info['entries'] if e]
-            if not entries:
-                return [], None
-            e = entries[0]
-            video_url = normalize_url(e) or query
-            track = Track(
-                title=e.get('title', 'Unknown Track'),
-                url=video_url,
-                duration=e.get('duration', 0) or 0,
-                requester=requester,
-                thumbnail=e.get('thumbnail')
-            )
-            return [track], None
-
-        if info.get('_type') == 'playlist' or ('entries' in info and is_url):
-            playlist_title = info.get('title', 'Playlist')
-            raw_entries = info.get('entries', [])
-            tracks = []
-            for e in raw_entries:
-                if not e:
-                    continue
-                video_url = normalize_url(e)
-                if not video_url:
-                    continue
-                t = Track(
-                    title=e.get('title', 'Unknown Track'),
-                    url=video_url,
-                    duration=e.get('duration', 0) or 0,
-                    requester=requester,
-                    thumbnail=e.get('thumbnail')
-                )
-                tracks.append(t)
-            return tracks, playlist_title
-
-        video_url = normalize_url(info) or (query if is_url else search_target)
-        track = Track(
-            title=info.get('title', 'Unknown Track'),
-            url=video_url,
-            duration=info.get('duration', 0) or 0,
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any], requester: Any) -> "Track":
+        url = payload.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise ExtractionError("Extractor returned an invalid track URL")
+        return cls(
+            title=str(payload.get("title") or "Unknown Track")[:500],
+            url=url,
+            duration=float(payload.get("duration") or 0),
             requester=requester,
-            thumbnail=info.get('thumbnail')
+            thumbnail=payload.get("thumbnail"),
         )
-        return [track], None
 
-def get_audio_info(video_url: str):
-    opts = {
-        **YDL_OPTS,
-        'extract_flat': False
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(video_url, download=False)
-        if 'entries' in info and info['entries']:
-            info = info['entries'][0]
 
-        audio_url = info.get('url')
-        http_headers = info.get('http_headers', {})
+class ExtractorPool:
+    """Run yt-dlp in killable child processes with a bounded global queue."""
 
-        if not audio_url and 'requested_formats' in info:
-            for fmt in info['requested_formats']:
-                if fmt.get('acodec') != 'none':
-                    audio_url = fmt.get('url')
-                    http_headers = fmt.get('http_headers', http_headers)
-                    break
-        if not audio_url and 'formats' in info:
-            for fmt in reversed(info['formats']):
-                if fmt.get('acodec') != 'none' and fmt.get('url'):
-                    audio_url = fmt.get('url')
-                    http_headers = fmt.get('http_headers', http_headers)
-                    break
+    def __init__(self) -> None:
+        self._semaphore = asyncio.Semaphore(EXTRACT_CONCURRENCY)
+        self._counter_lock = asyncio.Lock()
+        self._outstanding = 0
 
+    @property
+    def outstanding(self) -> int:
+        return self._outstanding
+
+    async def _reserve(self) -> None:
+        async with self._counter_lock:
+            if self._outstanding >= EXTRACT_CONCURRENCY + EXTRACT_WAITERS:
+                raise ExtractionBusyError(
+                    "The extractor queue is busy. Try again in a moment."
+                )
+            self._outstanding += 1
+
+    async def _release(self) -> None:
+        async with self._counter_lock:
+            self._outstanding -= 1
+
+    async def run(self, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+        await self._reserve()
+        try:
+            async with self._semaphore:
+                return await self._run_process(payload, timeout)
+        finally:
+            await self._release()
+
+    async def _run_process(
+        self, payload: dict[str, Any], timeout: int
+    ) -> dict[str, Any]:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "utils.extractor_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=os.getcwd(),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(json.dumps(payload).encode("utf-8")),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise ExtractionError(
+                f"Extractor timed out after {timeout} seconds"
+            ) from exc
+        except asyncio.CancelledError:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+
+        diagnostics = stderr.decode("utf-8", errors="replace").strip()
+        if diagnostics:
+            logger.warning("extractor_diagnostics message=%r", diagnostics[-2000:])
+        try:
+            result = json.loads(stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExtractionError("Extractor returned an invalid response") from exc
+        if process.returncode or not result.get("ok"):
+            raise ExtractionError(str(result.get("error") or "Extractor failed"))
+        return result
+
+    async def extract_music(
+        self, query: str, requester: Any
+    ) -> tuple[list[Track], str | None, bool]:
+        is_playlist = query.startswith(("http://", "https://")) and (
+            "list=" in query or "playlist" in query
+        )
+        result = await self.run(
+            {"action": "search", "query": query, "max_tracks": MAX_PLAYLIST_TRACKS},
+            PLAYLIST_EXTRACT_TIMEOUT if is_playlist else TRACK_EXTRACT_TIMEOUT,
+        )
+        tracks = [
+            Track.from_payload(item, requester) for item in result.get("tracks", [])
+        ]
+        return tracks, result.get("playlist_title"), bool(result.get("truncated"))
+
+    async def get_audio_info(self, video_url: str) -> dict[str, Any]:
+        result = await self.run(
+            {"action": "audio", "url": video_url}, TRACK_EXTRACT_TIMEOUT
+        )
+        audio_url = result.get("audio_url")
+        if not isinstance(audio_url, str) or not audio_url.startswith(
+            ("http://", "https://")
+        ):
+            raise ExtractionError("Extractor returned no playable audio URL")
+        headers = result.get("http_headers")
         return {
-            'audio_url': audio_url,
-            'http_headers': http_headers,
-            'title': info.get('title', 'Unknown'),
-            'duration': info.get('duration', 0),
-            'thumbnail': info.get('thumbnail'),
-            'url': video_url
+            "audio_url": audio_url,
+            "http_headers": headers if isinstance(headers, dict) else {},
+            "duration": float(result.get("duration") or 0),
         }
 
-def format_duration(seconds):
+
+def format_duration(seconds: float) -> str:
     if not seconds:
         return "00:00"
     minutes, secs = divmod(int(seconds), 60)
     hours, minutes = divmod(minutes, 60)
-    if hours > 0:
+    if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"

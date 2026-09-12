@@ -1,11 +1,15 @@
-version: '3.8'
-
 services:
   bot:
     build: .
     container_name: discord-music-bot
     restart: unless-stopped
+    init: true
     env_file: .env
-    environment:
-      - DISCORD_TOKEN=${DISCORD_TOKEN}
-      - COMMAND_PREFIX=${COMMAND_PREFIX}
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

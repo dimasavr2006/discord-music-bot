@@ -10,5 +10,6 @@ venv/
 *.egg-info/
 dist/
 build/
+audit/
 .git/
 *.log
