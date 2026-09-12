@@ -29,16 +29,33 @@ class QueueManager:
     def is_empty(self):
         return len(self.queue) == 0
 
+    def skip_to(self, index):
+        if not (0 <= index < len(self.queue)):
+            return False
+
+        if self.loop_mode == 'queue':
+            # Если включен цикл очереди - сохраняем текущий и пропущенные треки в конец очереди
+            if self.current:
+                self.queue.append(self.current)
+            skipped = self.queue[:index]
+            self.queue = self.queue[index:] + skipped
+        else:
+            # Если цикл выключен - просто отбрасываем пропущенные
+            self.queue = self.queue[index:]
+
+        self.current = None
+        return True
+
     def next_track(self):
         if self.loop_mode == 'track' and self.current:
             return self.current
         elif self.loop_mode == 'queue' and self.current:
             self.queue.append(self.current)
-        
+
         if self.queue:
             self.current = self.queue.pop(0)
             return self.current
-        
+
         self.current = None
         return None
 

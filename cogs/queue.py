@@ -15,21 +15,21 @@ class QueueView(discord.ui.View):
         start = self.page * self.items_per_page
         end = start + self.items_per_page
         page_items = self.queue[start:end]
-        
+
         embed = discord.Embed(
             title="Queue",
             description=f"Total tracks: {len(self.queue)}",
             color=discord.Color.purple()
         )
-        
+
         for i, track in enumerate(page_items, start=start + 1):
             embed.add_field(
                 name=f"{i}. {track.title[:50]}",
                 value=f"Duration: {format_duration(track.duration)} | Requested by: {track.requester.display_name}",
                 inline=False
             )
-        
-        total_pages = (len(self.queue) - 1) // self.items_per_page + 1
+
+        total_pages = max(1, (len(self.queue) - 1) // self.items_per_page + 1)
         embed.set_footer(text=f"Page {self.page + 1}/{total_pages}")
         return embed
 
@@ -41,7 +41,7 @@ class QueueView(discord.ui.View):
 
     @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
     async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
-        total_pages = (len(self.queue) - 1) // self.items_per_page + 1
+        total_pages = max(1, (len(self.queue) - 1) // self.items_per_page + 1)
         if self.page + 1 < total_pages:
             self.page += 1
             await interaction.response.edit_message(embed=self.get_embed(), view=self)
@@ -66,15 +66,30 @@ class QueueCommands(commands.Cog):
         if not music:
             await interaction.response.send_message("Music system not available!", ephemeral=True)
             return
-        
+
         queue_manager = music.get_queue(interaction.guild.id)
-        
+
         if queue_manager.is_empty() and not queue_manager.current:
             await interaction.response.send_message("Queue is empty!", ephemeral=True)
             return
-        
+
         view = QueueView(queue_manager.queue)
         await interaction.response.send_message(embed=view.get_embed(), view=view)
+
+    @app_commands.command(name="clear", description="Clear all tracks in queue")
+    async def clear(self, interaction: discord.Interaction):
+        music = self.get_music_cog()
+        if not music:
+            await interaction.response.send_message("Music system not available!", ephemeral=True)
+            return
+
+        queue_manager = music.get_queue(interaction.guild.id)
+        if queue_manager.is_empty():
+            await interaction.response.send_message("Queue is already empty!", ephemeral=True)
+            return
+
+        queue_manager.queue.clear()
+        await interaction.response.send_message("Queue cleared!")
 
     @app_commands.command(name="remove", description="Remove a song from queue")
     @app_commands.describe(index="Song number in queue")
@@ -83,10 +98,10 @@ class QueueCommands(commands.Cog):
         if not music:
             await interaction.response.send_message("Music system not available!", ephemeral=True)
             return
-        
+
         queue_manager = music.get_queue(interaction.guild.id)
         track = queue_manager.remove(index - 1)
-        
+
         if track:
             await interaction.response.send_message(f"Removed: **{track.title}**")
         else:
@@ -98,7 +113,7 @@ class QueueCommands(commands.Cog):
         if not music:
             await interaction.response.send_message("Music system not available!", ephemeral=True)
             return
-        
+
         queue_manager = music.get_queue(interaction.guild.id)
         queue_manager.shuffle()
         await interaction.response.send_message("Queue shuffled!")
