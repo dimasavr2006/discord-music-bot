@@ -71,14 +71,25 @@ def search(query: str, max_tracks: int) -> dict[str, Any]:
 
 
 def audio(url: str) -> dict[str, Any]:
+    errors = []
+    for client in ("web_safari", "android"):
+        try:
+            return _audio_with_client(url, client)
+        except Exception as exc:
+            errors.append(f"{client}: {exc}")
+    raise RuntimeError(
+        "No verified YouTube client returned audio: " + "; ".join(errors)
+    )
+
+
+def _audio_with_client(url: str, client: str) -> dict[str, Any]:
     options = {
         **BASE_OPTIONS,
         "ignoreerrors": False,
         "extract_flat": False,
-        # The default ANDROID_VR client returns signed URLs that produce HTTP 403
-        # from this production IP. web_safari is EJS-backed and was verified with
-        # FFmpeg on the deployment host.
-        "extractor_args": {"youtube": {"player_client": ["web_safari"]}},
+        # The default ANDROID_VR client returns HTTP 403 from this production IP.
+        # web_safari works with EJS; android covers videos without Safari formats.
+        "extractor_args": {"youtube": {"player_client": [client]}},
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
