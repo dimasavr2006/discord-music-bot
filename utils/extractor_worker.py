@@ -71,9 +71,16 @@ def search(query: str, max_tracks: int) -> dict[str, Any]:
 
 
 def audio(url: str) -> dict[str, Any]:
-    with yt_dlp.YoutubeDL(
-        {**BASE_OPTIONS, "ignoreerrors": False, "extract_flat": False}
-    ) as ydl:
+    options = {
+        **BASE_OPTIONS,
+        "ignoreerrors": False,
+        "extract_flat": False,
+        # The default ANDROID_VR client returns signed URLs that produce HTTP 403
+        # from this production IP. web_safari is EJS-backed and was verified with
+        # FFmpeg on the deployment host.
+        "extractor_args": {"youtube": {"player_client": ["web_safari"]}},
+    }
+    with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
         raise RuntimeError("No audio information was returned")

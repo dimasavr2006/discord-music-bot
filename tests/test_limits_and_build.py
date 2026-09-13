@@ -21,7 +21,9 @@ class LimitAndBuildTests(unittest.IsolatedAsyncioTestCase):
         patterns = set(
             (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
         )
-        self.assertTrue({".env", ".git", "audit", "tests", "fix.py"} <= patterns)
+        self.assertTrue(
+            {".env", ".git", "audit", "tests", "scripts", "fix.py"} <= patterns
+        )
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER musicbot", dockerfile)
         self.assertIn("HEALTHCHECK", dockerfile)
