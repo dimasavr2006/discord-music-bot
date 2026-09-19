@@ -512,6 +512,22 @@ class Music(commands.Cog):
     ) -> None:
         queue = self.queues.get(guild_id)
         if queue is None:
+            if disconnect:
+                get_guild = getattr(self.bot, "get_guild", None)
+                guild = get_guild(guild_id) if get_guild else None
+                voice_client = guild.voice_client if guild else None
+                if voice_client and voice_client.is_connected():
+                    try:
+                        await voice_client.disconnect(force=True)
+                    except Exception:
+                        logger.exception(
+                            "event=voice_disconnect_failed guild_id=%s", guild_id
+                        )
+                logger.info(
+                    "event=orphan_voice_closed guild_id=%s reason=%s",
+                    guild_id,
+                    reason,
+                )
             return
         async with queue.lock:
             if queue.closed:
